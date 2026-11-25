@@ -1,0 +1,183 @@
+"""
+AeroSentinel baseline tests.
+
+These assert ClearCam's *current* behavior on this machine, including known bugs
+(see docs/ARCHITECTURE.md §4). Bugs are pinned as-is; fixing them is a separate,
+isolated change after the baseline is green.
+
+Run: DEV=CPU python -m pytest tests/test_baseline.py -v
+Drives VideoCapture directly — never clearcam.__main__, because cam.start()
+blocks forever.
+"""
+import os
+import sys
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("DEV", "").upper() != "CPU",
+    reason="Baseline is defined for DEV=CPU on Pascal GPU; set DEV=CPU to run",
+)
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+
+# ---------------------------------------------------------------- environment
+
+def test_env_device_is_cpu():
+    from tinygrad import Device
+    assert Device.DEFAULT == "CPU"
+
+
+def test_env_lockfile_pins_tinygrad_commit():
+    raw = (REPO / "requirements.lock.txt").read_bytes()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8")
+    assert "ebe4623e93ec3814da5049c95d968de8bd3b28ea" in text
+
+
+def test_env_ffmpeg_resolves():
+    from utils.helpers import find_ffmpeg
+    path = find_ffmpeg()
+    assert shutil.which(path) or Path(path).exists()
+
+
+def test_env_fetch_returns_path():
+    """tinygrad fetch returns pathlib.Path at pinned commit (see ARCHITECTURE §6)."""
+    from tinygrad.helpers import fetch
+    p = fetch("https://raw.githubusercontent.com/pjreddie/darknet/master/data/coco.names")
+    assert isinstance(p, Path)
+    assert p.read_text().startswith("person")
+
+
+# ---------------------------------------------------------------- YOLO
+
+def test_yolo_constructs_and_infers():
+    from detection.yolov9 import YOLOv9
+    from utils.helpers import jit_infer
+    from tinygrad import Tensor
+    model = YOLOv9("t", res=960)
+    frame = (np.random.rand(480, 640, 3) * 255).astype(np.uint8)
+    preds = jit_infer(model, Tensor(frame), jit_cache={}).numpy()
+    assert preds.ndim == 2
+    assert preds.shape[1] == 6  # x1,y1,x2,y2,score,class_id (track_id added by OC-SORT)
+
+
+# ---------------------------------------------------------------- VOD pipeline
+
+@pytest.fixture
+def vod_clip(tmp_path):
+    """Generate a tiny .mp4 via ffmpeg so the test is self-contained."""
+    clip = tmp_path / "baseline_clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "testsrc=duration=3:size=320x240:rate=10",
+            "-pix_fmt", "yuv420p", str(clip),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return clip
+
+
+def test_vod_end_to_end(vod_clip, tmp_path, monkeypatch):
+    """Drive VideoCapture directly for a VOD clip; assert the pipeline runs.
+
+    NOTE: VideoCapture depends on module-level globals normally set in
+    clearcam.__main__ (database, global_settings, classes, alerts_on,
+    object_queue, model, yolo_jit_cache). We inject them here with
+    raising=False because they don't exist on the imported module until
+    __main__ runs. This is itself evidence of a coupling problem the source
+    adapter must fix (see docs/ARCHITECTURE.md §4, §5.1).
+
+    NOTE: run_inference returns an empty np.ndarray (shape (0, 6)) when no
+    OC-SORT tracks survive, and a list of 7-tuples when they do. Both are
+    valid; we accept either. (See ARCHITECTURE §4 item 7.)
+
+    NOTE: objects/video is created lazily by save_object() on first surviving
+    track; synthetic testsrc has no COCO objects, so it may not exist.
+    """
+    from utils.db import db
+    from detection.yolov9 import YOLOv9
+    import clearcam as cc
+
+    monkeypatch.setattr(cc, "BASE_DIR", tmp_path / "data", raising=False)
+    (tmp_path / "data" / "cameras").mkdir(parents=True)
+    monkeypatch.setattr(cc, "database", db(), raising=False)
+    monkeypatch.setattr(cc, "alerts_on", {}, raising=False)
+    monkeypatch.setattr(cc, "classes", {"0", "1", "2", "7"}, raising=False)
+    monkeypatch.setattr(cc, "global_settings", cc.GlobalSettings(), raising=False)
+    monkeypatch.setattr(cc, "object_queue", [], raising=False)
+    monkeypatch.setattr(cc, "qwen", None, raising=False)
+    monkeypatch.setattr(cc, "model", YOLOv9("t", res=960), raising=False)
+    monkeypatch.setattr(cc, "yolo_jit_cache", {}, raising=False)
+
+    d = cc.database
+    d.run_put("links", "baseline_cam", str(vod_clip))
+    try:
+        cam = cc.VideoCapture()
+        cam.init_cam(cam_name="baseline_cam", src=str(vod_clip))
+        assert cam.proc["baseline_cam"] is None  # pinned VOD bug
+
+        for _ in range(10):
+            cam.process_frame_vod(cam_name="baseline_cam")
+
+        preds = cam.last_preds["baseline_cam"]
+        assert preds is not None
+        if isinstance(preds, list) and preds:
+            assert preds[0].shape[-1] == 7
+        elif hasattr(preds, "ndim") and getattr(preds, "size", 0) > 0:
+            assert preds.ndim == 2
+
+        streams_dir = tmp_path / "data" / "cameras" / "baseline_cam" / "streams" / "video"
+        assert streams_dir.exists()
+        # objects/video is created lazily on first surviving track; synthetic
+        # testsrc produces none. Real-clip evidence: docs/evidence/baseline-cpu.md
+    finally:
+        d.run_delete("links", "baseline_cam")
+
+
+# ---------------------------------------------------------------- pinned bugs
+
+def test_pinned_bug_last_preds_bare_assignment():
+    """Bare self.last_preds = [] exists on the alerts_on=False branch."""
+    src = (REPO / "clearcam.py").read_text()
+    assert "self.last_preds = []" in src  # documents the bug; fix removes this
+
+
+def test_pinned_bug_og_shape_dead_param():
+    src = (REPO / "detection" / "yolov9.py").read_text()
+    assert "def __call__(self, frame, og_shape=None)" in src
+
+
+def test_pinned_bug_negative_vod_ts_offset():
+    src = (REPO / "clearcam.py").read_text()
+    assert "(cv2.CAP_PROP_POS_FRAMES) / self.src_fps[cam_name]) - 5" in src
+
+
+def test_pinned_bug_vod_initial_loop_starts_frame_loop():
+    src = (REPO / "clearcam.py").read_text()
+    assert "todo non vod only" in src
+
+
+def test_globalsettings_setstate_fills_new_fields():
+    from clearcam import GlobalSettings
+    old = GlobalSettings()
+    state = dict(old.__dict__)
+    state.pop("qwen_prompt", None)
+    state.pop("server_url", None)
+    new = GlobalSettings()
+    new.__setstate__(state)
+    assert hasattr(new, "qwen_prompt")
+    assert hasattr(new, "server_url")
+
+
+# ---------------------------------------------------------------- deferred
+
+@pytest.mark.skip(reason="Deferred: CUDA unavailable on Pascal; measure on capable hardware")
+def test_qwen_gate():
+    """Placeholder: once GPU works, measure peak VRAM and tok/s for Qwen3-VL."""
