@@ -87,19 +87,9 @@ def vod_clip(tmp_path):
 def test_vod_end_to_end(vod_clip, tmp_path, monkeypatch):
     """Drive VideoCapture directly for a VOD clip; assert the pipeline runs.
 
-    NOTE: VideoCapture depends on module-level globals normally set in
-    clearcam.__main__ (database, global_settings, classes, alerts_on,
-    object_queue, model, yolo_jit_cache). We inject them here with
-    raising=False because they don't exist on the imported module until
-    __main__ runs. This is itself evidence of a coupling problem the source
-    adapter must fix (see docs/ARCHITECTURE.md §4, §5.1).
-
-    NOTE: run_inference returns an empty np.ndarray (shape (0, 6)) when no
-    OC-SORT tracks survive, and a list of 7-tuples when they do. Both are
-    valid; we accept either. (See ARCHITECTURE §4 item 7.)
-
-    NOTE: objects/video is created lazily by save_object() on first surviving
-    track; synthetic testsrc has no COCO objects, so it may not exist.
+    Uses VideoCapture's DI (Milestone 1) for database/settings/classes.
+    Still monkeypatches BASE_DIR, object_queue, model, yolo_jit_cache since
+    those remain module-level state the adapter does not yet own.
     """
     from utils.db import db
     from detection.yolov9 import YOLOv9
@@ -107,21 +97,20 @@ def test_vod_end_to_end(vod_clip, tmp_path, monkeypatch):
 
     monkeypatch.setattr(cc, "BASE_DIR", tmp_path / "data", raising=False)
     (tmp_path / "data" / "cameras").mkdir(parents=True)
-    monkeypatch.setattr(cc, "database", db(), raising=False)
-    monkeypatch.setattr(cc, "alerts_on", {}, raising=False)
-    monkeypatch.setattr(cc, "classes", {"0", "1", "2", "7"}, raising=False)
-    monkeypatch.setattr(cc, "global_settings", cc.GlobalSettings(), raising=False)
     monkeypatch.setattr(cc, "object_queue", [], raising=False)
-    monkeypatch.setattr(cc, "qwen", None, raising=False)
     monkeypatch.setattr(cc, "model", YOLOv9("t", res=960), raising=False)
     monkeypatch.setattr(cc, "yolo_jit_cache", {}, raising=False)
+    monkeypatch.setattr(cc, "alerts_on", {}, raising=False)
 
-    d = cc.database
+    d = db()
     d.run_put("links", "baseline_cam", str(vod_clip))
     try:
-        cam = cc.VideoCapture()
+        cam = cc.VideoCapture(database=d, settings=cc.GlobalSettings(), classes={"0", "1", "2", "7"})
         cam.init_cam(cam_name="baseline_cam", src=str(vod_clip))
         assert cam.proc["baseline_cam"] is None  # pinned VOD bug
+        assert "baseline_cam" in cam.source
+        assert cam.source["baseline_cam"].kind == "vod"
+        assert cam.source["baseline_cam"].is_open
 
         for _ in range(10):
             cam.process_frame_vod(cam_name="baseline_cam")
@@ -135,9 +124,8 @@ def test_vod_end_to_end(vod_clip, tmp_path, monkeypatch):
 
         streams_dir = tmp_path / "data" / "cameras" / "baseline_cam" / "streams" / "video"
         assert streams_dir.exists()
-        # objects/video is created lazily on first surviving track; synthetic
-        # testsrc produces none. Real-clip evidence: docs/evidence/baseline-cpu.md
     finally:
+        cam.source["baseline_cam"].close()
         d.run_delete("links", "baseline_cam")
 
 

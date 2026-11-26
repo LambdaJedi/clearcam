@@ -1,4 +1,5 @@
 from tinygrad.tensor import Tensor
+from sources.factory import make_source, VIDEO_EXTENSIONS
 from tinygrad.helpers import fetch
 from tinygrad.dtype import dtypes
 from detection.yolov9 import YOLOv9
@@ -150,7 +151,14 @@ def _get_stream_resolution(src):
     return 1920, 1080
 
 class VideoCapture:
-  def __init__(self):
+  def __init__(self, database=None, settings=None, classes=None):
+    # Dependency injection (Milestone 1): optional overrides for __main__ globals.
+    # Falls back to module-level names for backward compatibility.
+    self._db = database
+    self._settings = settings
+    self._classes = classes
+    self.source = {}
+    self.metadata = {}
     self.output_dir_raw = {}
     self.frame_num = {}
     self.last_frame_num = {}
@@ -193,10 +201,16 @@ class VideoCapture:
     #self.det_shapes = []
 
   def init_cam(self, cam_name, src):
+    db = self._db if self._db is not None else database
     self.counter[cam_name] = RollingClassCounter(cam_name=cam_name, window_seconds=float('inf'))
     self.src[cam_name] = src # todo
     self.last_frames[cam_name] = deque(maxlen=2)
-    self.vod[cam_name] = src.endswith(('.mp4', '.avi', '.mov', '.mkv', '.webm'))
+    self.vod[cam_name] = src.endswith(VIDEO_EXTENSIONS)
+    # Milestone 1: construct (and open) a VideoSource for VOD only; live sources land in a later milestone
+    if self.vod[cam_name]:
+      self.source[cam_name] = make_source(cam_name, src)
+      self.metadata[cam_name] = self.source[cam_name].metadata
+      self.source[cam_name].open()
     self.frame_num[cam_name] = -1
     self.last_frame_num[cam_name] = -1
     self.object_set[cam_name] = set()
@@ -208,13 +222,13 @@ class VideoCapture:
     self.width[cam_name], self.height[cam_name] = _get_stream_resolution(src)
     self.settings[cam_name] = None
     self.start_time[cam_name] = None
-    
-    self.alert_counters[cam_name] = database.run_get("alerts",cam_name)
+
+    self.alert_counters[cam_name] = db.run_get("alerts",cam_name)
     if not self.alert_counters[cam_name]:
       self.alert_counters[cam_name] = dict()
       id, alert_counter = str(uuid.uuid4()), RollingClassCounter(window_seconds=None, max=1, classes={0,1,2,3,5,7},cam_name=cam_name)
       self.alert_counters[cam_name][id] = alert_counter
-      database.run_put("alerts", cam_name, alert_counter, id=id)
+      db.run_put("alerts", cam_name, alert_counter, id=id)
 
     self.last_det[cam_name] = -1
     self.last_live_check[cam_name] = time.time()
@@ -230,6 +244,9 @@ class VideoCapture:
     self.filename[cam_name] = None
     self.live_link_lock[cam_name] = threading.Lock()
     alerts_on[cam_name] = True
+
+  @property
+  def _database(self): return self._db if self._db is not None else database
 
   def start(self):
     cam_check = time.time()
@@ -375,7 +392,8 @@ class VideoCapture:
     if (y2_new - y1_new) < 100 or (x2_new - x1_new) < 100: return # too small
     crop = self.last_frames[cam_name][-1][y1_new:y2_new, x1_new:x2_new]
     cv2.imwrite(str(object_filename), crop)
-    if global_settings.use_clip or global_settings.use_face: object_queue.append(object_filename)
+    gs = self._settings if self._settings is not None else global_settings
+    if gs.use_clip or gs.use_face: object_queue.append(object_filename)
 
   def frame_loop(self, cam_name):
     fail_count = 0
@@ -408,6 +426,7 @@ class VideoCapture:
     self.cap[cam_name].grab()  # skip for max fps
     ret, frame = self.cap[cam_name].read()
     self.last_frames[cam_name].append(frame)
+    database = self._database
     if not ret or cam_name not in database.run_get("links", None):
       self.running[cam_name] = False
       if "Processing" not in database.run_get("analysis_prog", cam_name): database.run_put("analysis_prog", cam_name, {"Tracking":100}) # todo stop when done?
@@ -546,7 +565,11 @@ class VideoCapture:
               if cam_name in self.live_link: self.live_link[cam_name] = None
 
   def reset_vod(self, cam_name):
-    self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name]) # reset video on settings change
+    src = self.source.get(cam_name)
+    if src is not None:
+      src.close()
+      src.open()
+    self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name]) # still needed for save_object/run_inference until M2
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "objects", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "faces", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "event_images", ignore_errors=True)
@@ -557,7 +580,8 @@ class VideoCapture:
     preds = jit_infer(model, frame, frame.shape, jit_cache=yolo_jit_cache).numpy()
     thresh = (self.settings[cam_name].get("threshold") if self.settings[cam_name] else 0.5) or 0.5 #todo clean!
     online_targets = self.tracker[cam_name].update(preds, thresh)
-    online_targets = [p for p in online_targets if (classes is None or str(int(p.class_id)) in classes)]
+    _classes = self._classes if self._classes is not None else classes
+    online_targets = [p for p in online_targets if (_classes is None or str(int(p.class_id)) in _classes)]
     preds = []
     for x in online_targets:
       if x.tracklet_len < 1: continue # dont alert for 1 frame, too many false positives.  
@@ -583,7 +607,7 @@ class VideoCapture:
             break
         if not non_zone_alert and outside: continue
       preds.append(np.array([x.tlwh[0],x.tlwh[1],(x.tlwh[0]+x.tlwh[2]),(x.tlwh[1]+x.tlwh[3]),x.score,x.class_id,x.track_id]))
-      if (classes is None or str(int(x.class_id)) in classes):
+      if (_classes is None or str(int(x.class_id)) in _classes):
         new = int(x.track_id) not in self.object_set[cam_name]
         new_in_zone = int(x.track_id) not in self.object_set_zone[cam_name] and not outside
         if new:
@@ -1453,7 +1477,7 @@ if __name__ == "__main__":
 
   model = YOLOv9(global_settings.model_size, res=int(global_settings.model_res))
   object_finder = ObjectFinder()
-  cam = VideoCapture()
+  cam = VideoCapture(database=database, settings=global_settings, classes=classes)
 
   if global_settings.use_clip: object_finder.init_clip()
   if global_settings.use_face: object_finder.init_face()

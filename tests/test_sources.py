@@ -1,0 +1,98 @@
+"""Unit tests for the sources/ package (Milestone 1)."""
+import os
+import sys
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("DEV", "").upper() != "CPU",
+    reason="Baseline is defined for DEV=CPU on Pascal GPU; set DEV=CPU to run",
+)
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+
+@pytest.fixture
+def clip(tmp_path):
+    p = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=5",
+         "-pix_fmt", "yuv420p", str(p)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return p
+
+
+def test_factory_returns_vod_for_mp4(clip):
+    from sources.factory import make_source
+    src = make_source("cam1", str(clip))
+    assert src.kind == "vod"
+    assert src.name == "cam1"
+
+
+def test_vod_source_open_read_close(clip):
+    from sources.factory import make_source
+    src = make_source("cam1", str(clip))
+    src.open()
+    assert src.is_open
+    frame, meta = src.read()
+    assert frame is not None
+    assert frame.ndim == 3 and frame.shape[2] == 3
+    assert meta == {}
+    src.close()
+    assert not src.is_open
+
+
+def test_vod_source_exhausts_cleanly(clip):
+    from sources.factory import make_source
+    src = make_source("cam1", str(clip))
+    src.open()
+    # 1s @ 5fps = ~5 frames; read until None
+    last = None
+    for _ in range(50):
+        frame, _meta = src.read()
+        if frame is None:
+            break
+        last = frame
+    assert last is not None
+    # one more read after exhaustion should stay None
+    frame, _ = src.read()
+    assert frame is None
+    src.close()
+
+
+def test_vod_source_metadata_passthrough(clip):
+    from sources.factory import make_source
+    meta_in = {"altitude": 50, "heading": 90, "battery": 0.8}
+    src = make_source("drone1", str(clip), metadata=meta_in)
+    src.open()
+    _, meta = src.read()
+    assert meta["altitude"] == 50
+    assert meta["heading"] == 90
+    assert meta["battery"] == 0.8
+    src.close()
+
+
+def test_factory_rejects_live_for_now():
+    from sources.factory import make_source
+    with pytest.raises(NotImplementedError):
+        make_source("live1", "rtsp://example.com/stream")
+
+
+def test_factory_recognizes_all_vod_extensions(tmp_path):
+    from sources.factory import VIDEO_EXTENSIONS, make_source
+    for ext in VIDEO_EXTENSIONS:
+        # Don't actually open; just confirm the factory classifies it as VOD.
+        src = make_source("c", f"/tmp/x{ext}")
+        assert src.kind == "vod"
+
+
+def test_vod_source_raises_on_missing_file(tmp_path):
+    from sources.factory import make_source
+    src = make_source("bad", str(tmp_path / "nope.mp4"))
+    with pytest.raises(RuntimeError):
+        src.open()
