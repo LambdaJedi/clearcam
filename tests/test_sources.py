@@ -77,10 +77,43 @@ def test_vod_source_metadata_passthrough(clip):
     src.close()
 
 
-def test_factory_rejects_live_for_now():
+def test_vod_source_timestamp_advances(clip):
     from sources.factory import make_source
+    src = make_source("c1", str(clip))
+    src.open()
+    ts0 = src.timestamp()
+    for _ in range(3):
+        src.read()
+    ts1 = src.timestamp()
+    assert ts1 > ts0  # advanced by ~3 frames
+    src.close()
+
+
+def test_vod_source_fps_reported(clip):
+    from sources.factory import make_source
+    src = make_source("c1", str(clip))
+    src.open()
+    assert src.fps is not None and src.fps > 0
+    src.close()
+
+
+def test_factory_returns_deferred_for_live():
+    from sources.factory import make_source
+    from sources.deferred import DeferredSource
+    src = make_source("live1", "rtsp://example.com/stream")
+    assert isinstance(src, DeferredSource)
+    assert src.kind == "live"
+    assert not src.is_open
     with pytest.raises(NotImplementedError):
-        make_source("live1", "rtsp://example.com/stream")
+        src.open()
+
+
+def test_factory_returns_deferred_for_unknown():
+    from sources.factory import make_source
+    from sources.deferred import DeferredSource
+    src = make_source("weird", "foo://bar")
+    assert isinstance(src, DeferredSource)
+    assert src.kind == "unknown"
 
 
 def test_factory_recognizes_all_vod_extensions(tmp_path):

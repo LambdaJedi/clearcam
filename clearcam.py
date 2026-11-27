@@ -206,10 +206,10 @@ class VideoCapture:
     self.src[cam_name] = src # todo
     self.last_frames[cam_name] = deque(maxlen=2)
     self.vod[cam_name] = src.endswith(VIDEO_EXTENSIONS)
-    # Milestone 1: construct (and open) a VideoSource for VOD only; live sources land in a later milestone
+    # make_source returns a DeferredSource for live/unknown kinds (never raises); only VOD is opened here
+    self.source[cam_name] = make_source(cam_name, src)
+    self.metadata[cam_name] = self.source[cam_name].metadata
     if self.vod[cam_name]:
-      self.source[cam_name] = make_source(cam_name, src)
-      self.metadata[cam_name] = self.source[cam_name].metadata
       self.source[cam_name].open()
     self.frame_num[cam_name] = -1
     self.last_frame_num[cam_name] = -1
@@ -419,20 +419,17 @@ class VideoCapture:
         time.sleep(1)
 
   def process_frame_vod(self, cam_name):
-    if cam_name not in self.cap:
-      self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name])
-      self.src_fps[cam_name] = self.cap[cam_name].get(cv2.CAP_PROP_FPS) or 30
-
-    self.cap[cam_name].grab()  # skip for max fps
-    ret, frame = self.cap[cam_name].read()
+    src = self.source[cam_name]
+    frame, _meta = src.read()  # VODSource.read() does the skip-frame grab internally
     self.last_frames[cam_name].append(frame)
     database = self._database
-    if not ret or cam_name not in database.run_get("links", None):
+    if frame is None or cam_name not in database.run_get("links", None):
       self.running[cam_name] = False
       if "Processing" not in database.run_get("analysis_prog", cam_name): database.run_put("analysis_prog", cam_name, {"Tracking":100}) # todo stop when done?
     else:
       self.last_preds[cam_name] = self.run_inference(frame, cam_name=cam_name)
-      database.run_put("analysis_prog", cam_name, {"Tracking":self.cap[cam_name].get(cv2.CAP_PROP_POS_FRAMES)/self.cap[cam_name].get(cv2.CAP_PROP_FRAME_COUNT)*100})
+      total = getattr(src, "frame_count", 0) or 1
+      database.run_put("analysis_prog", cam_name, {"Tracking": getattr(src, "pos_frames", 0) / total * 100})
 
   def process_frame(self, cam_name):
     frame_num = self.frame_num[cam_name]
@@ -569,7 +566,7 @@ class VideoCapture:
     if src is not None:
       src.close()
       src.open()
-    self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name]) # still needed for save_object/run_inference until M2
+    if cam_name in self.cap: self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name]) # vestige; process_frame's VOD branch still reads it
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "objects", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "faces", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "event_images", ignore_errors=True)
@@ -589,7 +586,8 @@ class VideoCapture:
       if x.track_id not in self.pred_occs[cam_name]: self.pred_occs[cam_name][x.track_id] = [time.time()]
       if (len(self.pred_occs[cam_name][x.track_id]) < 10) or (len(self.pred_occs[cam_name][x.track_id]) < 20 and (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 1) or (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 10: # todo clean
         self. pred_occs[cam_name][x.track_id].append(time.time())
-        ts = round((self.cap[cam_name].get(cv2.CAP_PROP_POS_FRAMES) / self.src_fps[cam_name]) - 5,1) if self.vod[cam_name] else round((time.time() - self.start_time[cam_name] - 5),1)
+        if self.vod[cam_name]: ts = round(self.source[cam_name].timestamp() - 5, 1) # pinned: "- 5" offset kept in caller
+        else: ts = round((time.time() - self.start_time[cam_name] - 5),1)
         self.save_object(x, ts, cam_name=cam_name)
 
       if x.speed < 2.5: continue #min speed, don't detect still objects, they jitter too. # TODO what's the best min value?
