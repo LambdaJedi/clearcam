@@ -129,6 +129,36 @@ def test_vod_end_to_end(vod_clip, tmp_path, monkeypatch):
         d.run_delete("links", "baseline_cam")
 
 
+def test_live_init_cam_and_process_frame_use_source(tmp_path, monkeypatch):
+    """Live cameras get a LiveSource and process_frame pulls frames through it (no FFmpeg)."""
+    from utils.db import db
+    import clearcam as cc
+    from sources.live import LiveSource
+
+    monkeypatch.setattr(cc, "BASE_DIR", tmp_path / "data", raising=False)
+    (tmp_path / "data" / "cameras").mkdir(parents=True)
+    monkeypatch.setattr(cc, "alerts_on", {}, raising=False)
+    monkeypatch.setattr(cc, "_get_stream_resolution", lambda src: (64, 48))
+    monkeypatch.setattr(cc.VideoCapture, "_open_ffmpeg", lambda self, cam_name: (None, None))
+
+    cam = cc.VideoCapture(database=db(), settings=cc.GlobalSettings(), classes={"0"})
+    cam.init_cam(cam_name="live_cam", src="rtsp://example.invalid/stream")
+    src = cam.source["live_cam"]
+    assert isinstance(src, LiveSource) and src.is_open
+    assert cam.vod["live_cam"] is False
+
+    seen = []
+    monkeypatch.setattr(cam, "run_inference",
+                        lambda frame, cam_name: (seen.append(frame), np.zeros((0, 7)))[1])
+    cam.process_frame("live_cam")                      # no frame yet: returns quietly
+    assert seen == []
+
+    src.push(np.zeros((48, 64, 3), np.uint8))
+    cam.frame_num["live_cam"] = 0
+    cam.process_frame("live_cam")
+    assert len(seen) == 1 and seen[0].shape == (48, 64, 3)
+
+
 # ---------------------------------------------------------------- pinned bugs
 
 def test_pinned_bug_last_preds_bare_assignment():
@@ -144,7 +174,8 @@ def test_pinned_bug_og_shape_dead_param():
 
 def test_pinned_bug_negative_vod_ts_offset():
     src = (REPO / "clearcam.py").read_text()
-    assert "(cv2.CAP_PROP_POS_FRAMES) / self.src_fps[cam_name]) - 5" in src
+    # the "- 5" offset now lives in run_inference, applied to source.timestamp()
+    assert "self.source[cam_name].timestamp() - 5" in src
 
 
 def test_pinned_bug_vod_initial_loop_starts_frame_loop():

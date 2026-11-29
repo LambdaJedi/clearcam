@@ -174,7 +174,6 @@ class VideoCapture:
     self.hls_proc = {}
     self.running = {}
 
-    self.raw_frame = {}
     self.last_preds = {}
     self.last_frames = {}
 
@@ -184,8 +183,6 @@ class VideoCapture:
     self.current_stream_dir_raw = {}
     self.pred_occs = {}
     self.tracker = {}
-    self.cap = {}
-    self.src_fps = {}
     self.last_det = {}
     self.last_live_check = {}
     self.last_counter_update = {}
@@ -206,11 +203,10 @@ class VideoCapture:
     self.src[cam_name] = src # todo
     self.last_frames[cam_name] = deque(maxlen=2)
     self.vod[cam_name] = src.endswith(VIDEO_EXTENSIONS)
-    # make_source returns a DeferredSource for live/unknown kinds (never raises); only VOD is opened here
+    # make_source returns a VODSource for recorded files and a LiveSource for everything else
     self.source[cam_name] = make_source(cam_name, src)
     self.metadata[cam_name] = self.source[cam_name].metadata
-    if self.vod[cam_name]:
-      self.source[cam_name].open()
+    self.source[cam_name].open()
     self.frame_num[cam_name] = -1
     self.last_frame_num[cam_name] = -1
     self.object_set[cam_name] = set()
@@ -218,7 +214,6 @@ class VideoCapture:
     self.running[cam_name] = True
     self.output_dir_raw[cam_name] = BASE_DIR / "cameras" / f'{cam_name}' / "streams"
     self.last_preds[cam_name] = []
-    self.raw_frame[cam_name] = None
     self.width[cam_name], self.height[cam_name] = _get_stream_resolution(src)
     self.settings[cam_name] = None
     self.start_time[cam_name] = None
@@ -341,6 +336,7 @@ class VideoCapture:
       ]
       hls_proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
       if self.start_time[cam_name] is None: self.start_time[cam_name] = time.time()
+      self.source[cam_name].set_epoch(self.start_time[cam_name])
       
       command = [
           ffmpeg_path,
@@ -411,7 +407,7 @@ class VideoCapture:
               fail_count = 0
         else:
           fail_count = 0
-        self.raw_frame[cam_name] = np.frombuffer(raw_bytes, np.uint8).reshape((self.height[cam_name], self.width[cam_name], 3))
+        self.source[cam_name].push(np.frombuffer(raw_bytes, np.uint8).reshape((self.height[cam_name], self.width[cam_name], 3)))
         self.frame_num[cam_name] += 1
         time.sleep(1 / 100)
       except Exception as e:
@@ -421,7 +417,7 @@ class VideoCapture:
   def process_frame_vod(self, cam_name):
     src = self.source[cam_name]
     frame, _meta = src.read()  # VODSource.read() does the skip-frame grab internally
-    self.last_frames[cam_name].append(frame)
+    if frame is not None: self.last_frames[cam_name].append(frame)
     database = self._database
     if frame is None or cam_name not in database.run_get("links", None):
       self.running[cam_name] = False
@@ -432,11 +428,12 @@ class VideoCapture:
       database.run_put("analysis_prog", cam_name, {"Tracking": getattr(src, "pos_frames", 0) / total * 100})
 
   def process_frame(self, cam_name):
+    if self.vod[cam_name]: return # VOD frames are handled by process_frame_vod
     frame_num = self.frame_num[cam_name]
     last_frame_num = self.last_frame_num[cam_name]
-    if self.raw_frame[cam_name] is None: return
-    frame = self.raw_frame[cam_name].copy()
     if frame_num == last_frame_num: return
+    frame, _meta = self.source[cam_name].read() # non-blocking; None until the first frame arrives
+    if frame is None: return
 
     # don't run inference when no active scheds
     if not any(counter.is_active() for _, counter in self.alert_counters[cam_name].items()): self.last_preds[cam_name] = [] # to remove annotation when no alerts active
@@ -461,7 +458,7 @@ class VideoCapture:
       if self.last_preview_time[cam_name] is None or time.time() - self.last_preview_time[cam_name] >= 3600: # preview every hour
         self.last_preview_time[cam_name] = time.time()
         self.filename[cam_name] = BASE_DIR / "cameras" / f"{cam_name}/preview.png"
-        write_png(self.filename[cam_name], self.raw_frame[cam_name])
+        write_png(self.filename[cam_name], frame)
       for _,alert in self.alert_counters[cam_name].items():
           if alert.desc is not None: continue
           if not alert.is_active():
@@ -475,7 +472,7 @@ class VideoCapture:
               filepath.mkdir(parents=True, exist_ok=True)
               annotated_frame = draw_predictions(self.last_frames[cam_name][-1].copy(), filtered_preds, color_dict)
               # todo alerts can be sent with the wrong thumbnail if two happen quickly, use map
-              ts = int(self.cap[cam_name].get(cv2.CAP_PROP_POS_FRAMES) / self.src_fps[cam_name]) - 5 if self.vod[cam_name] else int(time.time() - self.start_time[cam_name] - 15)
+              ts = int(self.source[cam_name].timestamp() - 15)
               self.filename[cam_name] = filepath / f"{ts}_notif.jpg" if alert.is_notif else filepath / f"{ts}.jpg"
               if not self.vod[cam_name]: cv2.imwrite(str(self.filename[cam_name]), annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85]) # we've 10MB limit for video file, raw png is 3MB!
               if (plain := filepath / f"{ts}.jpg").exists() and (filepath / f"{ts}_notif.jpg").exists():
@@ -566,7 +563,6 @@ class VideoCapture:
     if src is not None:
       src.close()
       src.open()
-    if cam_name in self.cap: self.cap[cam_name] = cv2.VideoCapture(self.src[cam_name]) # vestige; process_frame's VOD branch still reads it
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "objects", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "faces", ignore_errors=True)
     shutil.rmtree(BASE_DIR / "cameras" / cam_name / "event_images", ignore_errors=True)
@@ -586,8 +582,7 @@ class VideoCapture:
       if x.track_id not in self.pred_occs[cam_name]: self.pred_occs[cam_name][x.track_id] = [time.time()]
       if (len(self.pred_occs[cam_name][x.track_id]) < 10) or (len(self.pred_occs[cam_name][x.track_id]) < 20 and (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 1) or (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 10: # todo clean
         self. pred_occs[cam_name][x.track_id].append(time.time())
-        if self.vod[cam_name]: ts = round(self.source[cam_name].timestamp() - 5, 1) # pinned: "- 5" offset kept in caller
-        else: ts = round((time.time() - self.start_time[cam_name] - 5),1)
+        ts = round(self.source[cam_name].timestamp() - 5, 1) # pinned: "- 5" offset kept in caller
         self.save_object(x, ts, cam_name=cam_name)
 
       if x.speed < 2.5: continue #min speed, don't detect still objects, they jitter too. # TODO what's the best min value?

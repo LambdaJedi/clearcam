@@ -4,10 +4,14 @@ A VideoSource wraps a frame producer (recorded file, live stream, virtual drone)
 and presents a uniform read() interface to the detection pipeline. Metadata is
 a dict sidecar; empty for CCTV/VOD, populated for drones in M4.
 
-Timestamp contract (M2):
-  - timestamp() : source-relative seconds. VOD: pos_frames/fps. Live: now-start.
+Timestamp contract:
+  - timestamp() : source-relative seconds. VOD: pos_frames/fps. Live: now - epoch.
   - wallclock() : unix wall-clock seconds for the frame.
   - fps         : nominal fps, or None for live sources.
+
+read() contract:
+  - VOD:  (frame, meta); frame is None at end-of-stream.
+  - Live: (frame, meta); frame is None when no frame has arrived yet (non-blocking).
 """
 from abc import ABC, abstractmethod
 import time
@@ -28,7 +32,7 @@ class VideoSource(ABC):
 
     @abstractmethod
     def read(self) -> tuple[np.ndarray | None, dict]:
-        """Return (frame, metadata). frame is None on end-of-stream/error."""
+        """Return (frame, metadata). See module docstring for None semantics."""
 
     @abstractmethod
     def close(self) -> None:

@@ -1,6 +1,7 @@
-"""Unit tests for the sources/ package (Milestone 1)."""
+"""Unit tests for the sources/ package (Milestones 1-3a)."""
 import os
 import sys
+import time
 import subprocess
 from pathlib import Path
 
@@ -97,25 +98,6 @@ def test_vod_source_fps_reported(clip):
     src.close()
 
 
-def test_factory_returns_deferred_for_live():
-    from sources.factory import make_source
-    from sources.deferred import DeferredSource
-    src = make_source("live1", "rtsp://example.com/stream")
-    assert isinstance(src, DeferredSource)
-    assert src.kind == "live"
-    assert not src.is_open
-    with pytest.raises(NotImplementedError):
-        src.open()
-
-
-def test_factory_returns_deferred_for_unknown():
-    from sources.factory import make_source
-    from sources.deferred import DeferredSource
-    src = make_source("weird", "foo://bar")
-    assert isinstance(src, DeferredSource)
-    assert src.kind == "unknown"
-
-
 def test_factory_recognizes_all_vod_extensions(tmp_path):
     from sources.factory import VIDEO_EXTENSIONS, make_source
     for ext in VIDEO_EXTENSIONS:
@@ -129,3 +111,56 @@ def test_vod_source_raises_on_missing_file(tmp_path):
     src = make_source("bad", str(tmp_path / "nope.mp4"))
     with pytest.raises(RuntimeError):
         src.open()
+
+
+# ---------------------------------------------------------------- live (M3a)
+
+def test_factory_returns_live_for_streams():
+    from sources.factory import make_source
+    from sources.live import LiveSource
+    for url in ("rtsp://example.com/stream", "http://example.com/x.m3u8", "udp://239.0.0.1:1234"):
+        src = make_source("live1", url)
+        assert isinstance(src, LiveSource)
+        assert src.kind == "live"
+
+
+def test_live_source_read_before_open_and_before_frame():
+    from sources.live import LiveSource
+    src = LiveSource("l", "rtsp://x")
+    assert src.read()[0] is None          # not open
+    src.open()
+    assert src.is_open
+    assert src.read()[0] is None          # open, no frame yet
+
+
+def test_live_source_push_read_returns_copy():
+    from sources.live import LiveSource
+    src = LiveSource("l", "rtsp://x", metadata={"altitude": 50})
+    src.open()
+    f = np.full((4, 4, 3), 9, np.uint8)
+    src.push(f)
+    got, meta = src.read()
+    assert meta == {"altitude": 50}
+    assert got is not f and (got == f).all()
+    got[:] = 0
+    assert (f == 9).all()                 # mutating the copy leaves the slot intact
+
+
+def test_live_source_close_is_idempotent_and_clears_frame():
+    from sources.live import LiveSource
+    src = LiveSource("l", "rtsp://x")
+    src.open()
+    src.push(np.zeros((2, 2, 3), np.uint8))
+    src.close()
+    src.close()
+    assert not src.is_open
+    assert src.read()[0] is None
+
+
+def test_live_source_timestamp_uses_epoch():
+    from sources.live import LiveSource
+    src = LiveSource("l", "rtsp://x")
+    assert src.timestamp() == 0.0         # no epoch yet
+    src.set_epoch(time.time() - 100)
+    assert 99 < src.timestamp() < 102
+    assert src.fps is None
