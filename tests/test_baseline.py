@@ -211,6 +211,38 @@ def test_event_sidecar_written_only_when_metadata_present(tmp_path, monkeypatch)
     assert data["telemetry"]["lat"] == -26.2
 
 
+def test_rules_flow_flags_and_writes_red_box_event(tmp_path, monkeypatch):
+    """Flagged track -> red box on the saved image and flags in the sidecar JSON."""
+    import json, cv2
+    from rules import RuleEngine, RestrictedZoneRule
+    cc, cam, _ = _live_cam_env(tmp_path, monkeypatch)
+    cam.init_cam(cam_name="drone_cam", src="drone:udp://127.0.0.1:5000")
+    lat, lon = -26.2045, 28.0478
+    zone = [(lat + .001, lon - .001), (lat + .001, lon + .001), (lat - .001, lon + .001), (lat - .001, lon - .001)]
+    cam.rules["drone_cam"] = RuleEngine([RestrictedZoneRule(zone, name="yard")])
+    cam.frame_meta["drone_cam"] = {"lat": lat, "lon": lon, "altitude_m": 40.0, "heading_deg": 0.0}
+    tracks = [(7, 0, 28.0, 20.0, 36.0, 40.0, 0.9)]
+    cam.last_tracks["drone_cam"] = tracks
+    cam.last_flags["drone_cam"] = cam.rules["drone_cam"].evaluate(tracks, cam.frame_meta["drone_cam"], (48, 64))
+    assert cam.last_flags["drone_cam"] and cam.last_flags["drone_cam"][0].new
+    frame = np.zeros((48, 64, 3), np.uint8)
+    cam._handle_flags("drone_cam", frame)
+    imgs = list((tmp_path / "data" / "cameras" / "drone_cam" / "event_images").rglob("*_flag.jpg"))
+    assert len(imgs) == 1
+    px = cv2.imread(str(imgs[0]))
+    assert ((px[:, :, 2] > 150) & (px[:, :, 1] < 100)).any()      # something red was drawn
+    side = json.loads(imgs[0].with_suffix(".json").read_text())
+    assert side["flags"][0]["rule"] == "restricted_zone" and side["flags"][0]["track_id"] == 7
+
+
+def test_no_rules_file_means_no_flags(tmp_path, monkeypatch):
+    cc, cam, _ = _live_cam_env(tmp_path, monkeypatch)
+    cam.init_cam(cam_name="drone_cam", src="drone:udp://127.0.0.1:5000")
+    assert cam.rules["drone_cam"].rules == []
+    cam._handle_flags("drone_cam", np.zeros((48, 64, 3), np.uint8))   # nothing flagged, nothing written
+    assert not list((tmp_path / "data").rglob("*_flag.jpg"))
+
+
 # ---------------------------------------------------------------- pinned bugs
 
 def test_pinned_bug_last_preds_bare_assignment():

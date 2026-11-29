@@ -1,0 +1,27 @@
+{
+  "cooldown_s": 60,
+  "hfov_deg": 80,
+  "rules": [
+    {
+      "type": "restricted_zone",
+      "name": "north yard",
+      "classes": [0],
+      "min_seconds": 0,
+      "polygon": [[-26.2035, 28.0468], [-26.2035, 28.0488], [-26.2056, 28.0488], [-26.2056, 28.0468]]
+    },
+    {
+      "type": "after_hours",
+      "name": "after hours",
+      "allowed": "06:00-20:00",
+      "classes": [0, 2],
+      "min_seconds": 0
+    },
+    {
+      "type": "loitering",
+      "name": "loitering",
+      "classes": [0],
+      "radius_m": 3,
+      "seconds": 20
+    }
+  ]
+}

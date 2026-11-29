@@ -30,6 +30,7 @@ import pickle
 import os
 from ocsort_tracker import ocsort
 import selfnotify
+from rules import load_rules, draw_flagged
 
 (BASE_DIR / "cameras").mkdir(parents=True, exist_ok=True)
 models = {1: "t", 2: "s", 3: "m", 4: "c", 5: "e", 6: "nano", 7: "small", 8:"medium", 9:"large"}
@@ -160,6 +161,9 @@ class VideoCapture:
     self.source = {}
     self.metadata = {}
     self.frame_meta = {} # latest per-frame metadata (telemetry for drones, {} for CCTV)
+    self.rules = {} # cam_name -> RuleEngine (suspicious-activity rules, Milestone 5)
+    self.last_tracks = {} # cam_name -> tracked objects of the latest inference, BEFORE the speed filter
+    self.last_flags = {} # cam_name -> rule flags of the latest inference
     self.output_dir_raw = {}
     self.frame_num = {}
     self.last_frame_num = {}
@@ -207,6 +211,8 @@ class VideoCapture:
     # make_source returns a VODSource for recorded files and a LiveSource for everything else
     self.source[cam_name] = make_source(cam_name, src)
     self.metadata[cam_name] = self.source[cam_name].metadata
+    self.rules[cam_name] = load_rules(BASE_DIR / "patrol_rules.json") # no file -> no rules -> no behaviour change
+    self.last_tracks[cam_name], self.last_flags[cam_name] = [], []
     self.source[cam_name].open()
     self.frame_num[cam_name] = -1
     self.last_frame_num[cam_name] = -1
@@ -393,11 +399,34 @@ class VideoCapture:
     gs = self._settings if self._settings is not None else global_settings
     if gs.use_clip or gs.use_face: object_queue.append(object_filename)
 
-  def _write_event_sidecar(self, cam_name, image_path, ts):
-    """Save the frame metadata (drone telemetry) next to an event image. No-op for CCTV (empty metadata)."""
+  def _write_event_sidecar(self, cam_name, image_path, ts, flags=None):
+    """Save frame metadata (drone telemetry) and rule flags next to an event image. No-op when there is neither."""
     meta = self.frame_meta.get(cam_name)
-    if not meta: return
-    Path(image_path).with_suffix(".json").write_text(json.dumps({"cam": cam_name, "ts": ts, "wallclock": time.time(), "telemetry": meta}, default=str))
+    flags = list(flags or [])
+    if not meta and not flags: return
+    data = {"cam": cam_name, "ts": ts, "wallclock": time.time(), "telemetry": meta or {}}
+    if flags: data["flags"] = [f.to_dict() for f in flags]
+    Path(image_path).with_suffix(".json").write_text(json.dumps(data, default=str))
+
+  def _save_flag_event(self, cam_name, frame, tracks, flags):
+    """Red-box event image + sidecar for newly flagged tracks. Returns the image path."""
+    ts = int(self.source[cam_name].timestamp() - 15)
+    folder = BASE_DIR / "cameras" / f"{cam_name}/event_images/{datetime.now().strftime('%Y-%m-%d')}"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{ts}_flag.jpg"
+    img = draw_flagged(frame.copy(), tracks, flags, labels=None)
+    cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    self._write_event_sidecar(cam_name, path, ts, flags)
+    gs = self._settings if self._settings is not None else global_settings
+    if not self.vod[cam_name] and getattr(gs, "userID", None):
+      text = f"Suspicious activity ({cam_name}): " + "; ".join(sorted({f.reason for f in flags}))
+      threading.Thread(target=send_notif, kwargs={"session_token": gs.userID, "text": text, "body_text": None, "host": gs.server_url, "img": path}, daemon=True).start()
+    return path
+
+  def _handle_flags(self, cam_name, frame):
+    flags = self.last_flags.get(cam_name) or []
+    new = [f for f in flags if f.new]
+    if new: self._save_flag_event(cam_name, frame, self.last_tracks.get(cam_name, []), flags)
 
   def frame_loop(self, cam_name):
     fail_count = 0
@@ -449,6 +478,7 @@ class VideoCapture:
     else:
       if alerts_on[cam_name]:
         preds = self.run_inference(frame, cam_name=cam_name)
+        self._handle_flags(cam_name, frame)
         self.last_frames[cam_name].append(frame.copy())
         self.last_preds[cam_name] = preds.copy()
         self.last_frame_num[cam_name] = self.frame_num[cam_name]
@@ -480,6 +510,9 @@ class VideoCapture:
               filepath = BASE_DIR / "cameras" / f"{cam_name}/event_images/{timestamp}"
               filepath.mkdir(parents=True, exist_ok=True)
               annotated_frame = draw_predictions(self.last_frames[cam_name][-1].copy(), filtered_preds, color_dict)
+              if self.last_flags.get(cam_name): # suspicious tracks get a red box on top
+                flagged = {f.track_id for f in self.last_flags[cam_name]}
+                annotated_frame = draw_flagged(annotated_frame, [t for t in self.last_tracks[cam_name] if int(t[0]) in flagged], self.last_flags[cam_name])
               # todo alerts can be sent with the wrong thumbnail if two happen quickly, use map
               ts = int(self.source[cam_name].timestamp() - 15)
               self.filename[cam_name] = filepath / f"{ts}_notif.jpg" if alert.is_notif else filepath / f"{ts}.jpg"
@@ -487,7 +520,7 @@ class VideoCapture:
               if (plain := filepath / f"{ts}.jpg").exists() and (filepath / f"{ts}_notif.jpg").exists():
                 plain.unlink() # only one image per event
                 self.filename[cam_name] = filepath / f"{ts}_notif.jpg"
-              self._write_event_sidecar(cam_name, self.filename[cam_name], ts)
+              self._write_event_sidecar(cam_name, self.filename[cam_name], ts, self.last_flags.get(cam_name))
               if not self.vod[cam_name] and alert.is_notif:
                 title = f"Event Detected ({cam_name})"
                 threading.Thread(target=send_notif, kwargs={"session_token": global_settings.userID,"text":title,"body_text": None,"host": global_settings.server_url, "img": self.filename[cam_name]}, daemon=True).start()
@@ -586,8 +619,10 @@ class VideoCapture:
     _classes = self._classes if self._classes is not None else classes
     online_targets = [p for p in online_targets if (_classes is None or str(int(p.class_id)) in _classes)]
     preds = []
+    all_tracks = [] # every confirmed track, before the speed filter: stationary people matter for loitering
     for x in online_targets:
       if x.tracklet_len < 1: continue # dont alert for 1 frame, too many false positives.  
+      all_tracks.append((int(x.track_id), int(x.class_id), x.tlwh[0], x.tlwh[1], x.tlwh[0]+x.tlwh[2], x.tlwh[1]+x.tlwh[3], float(x.score)))
       # add to objects, regarless of speed
       if x.track_id not in self.pred_occs[cam_name]: self.pred_occs[cam_name][x.track_id] = [time.time()]
       if (len(self.pred_occs[cam_name][x.track_id]) < 10) or (len(self.pred_occs[cam_name][x.track_id]) < 20 and (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 1) or (time.time() - self.pred_occs[cam_name][x.track_id][-1]) > 10: # todo clean
@@ -620,6 +655,9 @@ class VideoCapture:
         for _, alert in self.alert_counters[cam_name].items():
           if not alert.get_counts()[1] and ((new and not alert.zone) or (new_in_zone and alert.zone)): alert.add(int(x.class_id))
   
+    self.last_tracks[cam_name] = all_tracks
+    engine = self.rules.get(cam_name)
+    self.last_flags[cam_name] = engine.evaluate(all_tracks, self.frame_meta.get(cam_name) or {}, tuple(frame.shape[:2])) if engine else []
     preds = np.array(preds)
     return preds
 
