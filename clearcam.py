@@ -1,5 +1,5 @@
 from tinygrad.tensor import Tensor
-from sources.factory import make_source, VIDEO_EXTENSIONS
+from sources.factory import make_source, stream_url, is_vod_src, VIDEO_EXTENSIONS
 from tinygrad.helpers import fetch
 from tinygrad.dtype import dtypes
 from detection.yolov9 import YOLOv9
@@ -159,6 +159,7 @@ class VideoCapture:
     self._classes = classes
     self.source = {}
     self.metadata = {}
+    self.frame_meta = {} # latest per-frame metadata (telemetry for drones, {} for CCTV)
     self.output_dir_raw = {}
     self.frame_num = {}
     self.last_frame_num = {}
@@ -202,7 +203,7 @@ class VideoCapture:
     self.counter[cam_name] = RollingClassCounter(cam_name=cam_name, window_seconds=float('inf'))
     self.src[cam_name] = src # todo
     self.last_frames[cam_name] = deque(maxlen=2)
-    self.vod[cam_name] = src.endswith(VIDEO_EXTENSIONS)
+    self.vod[cam_name] = is_vod_src(src)
     # make_source returns a VODSource for recorded files and a LiveSource for everything else
     self.source[cam_name] = make_source(cam_name, src)
     self.metadata[cam_name] = self.source[cam_name].metadata
@@ -214,7 +215,7 @@ class VideoCapture:
     self.running[cam_name] = True
     self.output_dir_raw[cam_name] = BASE_DIR / "cameras" / f'{cam_name}' / "streams"
     self.last_preds[cam_name] = []
-    self.width[cam_name], self.height[cam_name] = _get_stream_resolution(src)
+    self.width[cam_name], self.height[cam_name] = _get_stream_resolution(stream_url(src))
     self.settings[cam_name] = None
     self.start_time[cam_name] = None
 
@@ -292,6 +293,7 @@ class VideoCapture:
     if cam_name in self.hls_proc and self.hls_proc[cam_name]: self.hls_proc[cam_name].kill()
     src = self.src[cam_name]
     if type(src) != str: return # todo, fixes a crash, fix cause
+    src = stream_url(src) # drone:<url> -> <url>
 
     ffmpeg_path = find_ffmpeg()
     
@@ -391,6 +393,12 @@ class VideoCapture:
     gs = self._settings if self._settings is not None else global_settings
     if gs.use_clip or gs.use_face: object_queue.append(object_filename)
 
+  def _write_event_sidecar(self, cam_name, image_path, ts):
+    """Save the frame metadata (drone telemetry) next to an event image. No-op for CCTV (empty metadata)."""
+    meta = self.frame_meta.get(cam_name)
+    if not meta: return
+    Path(image_path).with_suffix(".json").write_text(json.dumps({"cam": cam_name, "ts": ts, "wallclock": time.time(), "telemetry": meta}, default=str))
+
   def frame_loop(self, cam_name):
     fail_count = 0
     frame_size = self.width[cam_name] * self.height[cam_name] * 3
@@ -432,8 +440,9 @@ class VideoCapture:
     frame_num = self.frame_num[cam_name]
     last_frame_num = self.last_frame_num[cam_name]
     if frame_num == last_frame_num: return
-    frame, _meta = self.source[cam_name].read() # non-blocking; None until the first frame arrives
+    frame, meta = self.source[cam_name].read() # non-blocking; None until the first frame arrives
     if frame is None: return
+    self.frame_meta[cam_name] = meta
 
     # don't run inference when no active scheds
     if not any(counter.is_active() for _, counter in self.alert_counters[cam_name].items()): self.last_preds[cam_name] = [] # to remove annotation when no alerts active
@@ -478,6 +487,7 @@ class VideoCapture:
               if (plain := filepath / f"{ts}.jpg").exists() and (filepath / f"{ts}_notif.jpg").exists():
                 plain.unlink() # only one image per event
                 self.filename[cam_name] = filepath / f"{ts}_notif.jpg"
+              self._write_event_sidecar(cam_name, self.filename[cam_name], ts)
               if not self.vod[cam_name] and alert.is_notif:
                 title = f"Event Detected ({cam_name})"
                 threading.Thread(target=send_notif, kwargs={"session_token": global_settings.userID,"text":title,"body_text": None,"host": global_settings.server_url, "img": self.filename[cam_name]}, daemon=True).start()
@@ -743,6 +753,13 @@ class HLSRequestHandler(BaseHTTPRequestHandler):
           output_path.unlink()
 
         if parsed_path.path == "/get_vapid_key": return self.send_200(body={"vapid_key":selfnotify.keygen()})
+
+        if parsed_path.path == "/get_telemetry":
+          if not cam_name:
+            self.send_error(400, "Missing cam parameter")
+            return
+          self.send_200(cam.frame_meta.get(cam_name, {}))
+          return
 
         if parsed_path.path == "/set_max_storage":
           max_gb = float(query.get("max", [None])[0])

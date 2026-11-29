@@ -15,8 +15,8 @@ from sources.base import VideoSource
 
 
 class LiveSource(VideoSource):
-    def __init__(self, name: str, src: str, metadata: dict | None = None):
-        super().__init__(name, src, kind="live", metadata=metadata)
+    def __init__(self, name: str, src: str, metadata: dict | None = None, kind: str = "live"):
+        super().__init__(name, src, kind=kind, metadata=metadata)
         self._lock = threading.Lock()
         self._frame: np.ndarray | None = None
         self._open = False

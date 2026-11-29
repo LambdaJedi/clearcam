@@ -159,6 +159,58 @@ def test_live_init_cam_and_process_frame_use_source(tmp_path, monkeypatch):
     assert len(seen) == 1 and seen[0].shape == (48, 64, 3)
 
 
+def _live_cam_env(tmp_path, monkeypatch):
+    """Shared setup: a VideoCapture whose FFmpeg + stream probing are mocked out."""
+    from utils.db import db
+    import clearcam as cc
+
+    monkeypatch.setattr(cc, "BASE_DIR", tmp_path / "data", raising=False)
+    (tmp_path / "data" / "cameras").mkdir(parents=True)
+    monkeypatch.setattr(cc, "alerts_on", {}, raising=False)
+    probed = []
+    monkeypatch.setattr(cc, "_get_stream_resolution", lambda src: (probed.append(src), (64, 48))[1])
+    monkeypatch.setattr(cc.VideoCapture, "_open_ffmpeg", lambda self, cam_name: (None, None))
+    cam = cc.VideoCapture(database=db(), settings=cc.GlobalSettings(), classes={"0"})
+    return cc, cam, probed
+
+
+def test_drone_init_cam_and_telemetry_flow(tmp_path, monkeypatch):
+    """A drone: camera is live, FFmpeg gets the bare URL, and process_frame keeps per-frame telemetry."""
+    from sources.drone import DroneSource
+    cc, cam, probed = _live_cam_env(tmp_path, monkeypatch)
+
+    cam.init_cam(cam_name="drone_cam", src="drone:udp://127.0.0.1:5000")
+    src = cam.source["drone_cam"]
+    assert isinstance(src, DroneSource) and src.is_open
+    assert cam.vod["drone_cam"] is False
+    assert probed == ["udp://127.0.0.1:5000"]          # the drone: marker never reaches FFmpeg
+
+    seen = []
+    monkeypatch.setattr(cam, "run_inference",
+                        lambda frame, cam_name: (seen.append(frame), np.zeros((0, 7)))[1])
+    src.push(np.zeros((48, 64, 3), np.uint8))
+    cam.frame_num["drone_cam"] = 0
+    cam.process_frame("drone_cam")
+    assert len(seen) == 1
+    meta = cam.frame_meta["drone_cam"]
+    assert "lat" in meta and "lon" in meta and "altitude_m" in meta
+
+
+def test_event_sidecar_written_only_when_metadata_present(tmp_path, monkeypatch):
+    import json
+    cc, cam, _ = _live_cam_env(tmp_path, monkeypatch)
+    img = tmp_path / "12_notif.jpg"
+    cam.frame_meta["cctv"] = {}
+    cam._write_event_sidecar("cctv", img, 12)
+    assert not img.with_suffix(".json").exists()       # CCTV behaviour unchanged
+
+    cam.frame_meta["drone"] = {"lat": -26.2, "lon": 28.0, "altitude_m": 40.0}
+    cam._write_event_sidecar("drone", img, 12)
+    data = json.loads(img.with_suffix(".json").read_text())
+    assert data["cam"] == "drone" and data["ts"] == 12
+    assert data["telemetry"]["lat"] == -26.2
+
+
 # ---------------------------------------------------------------- pinned bugs
 
 def test_pinned_bug_last_preds_bare_assignment():
