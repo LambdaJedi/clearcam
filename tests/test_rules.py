@@ -135,3 +135,17 @@ def test_overlay_draws_red_only_for_flagged():
     assert (out[230:250, 310, :] == (0, 0, 255)).all() or (out[240, 308:313] == (0, 0, 255)).any()
     assert tuple(out[300, 500]) == (80, 200, 80) or tuple(out[300:302, 500][0]) == (80, 200, 80)
     assert 1 in flagged_ids
+
+
+def test_overlay_label_stays_inside_frame_for_box_at_right_edge():
+    eng = RuleEngine([RestrictedZoneRule(SQUARE, name="north yard")])
+    box = (600, 100, 630, 180)
+    flags = eng.evaluate([trk(1, box=box)], {**TEL, "lon": LON}, HW, now=1000)
+    tr = trk(1, box=box)
+    flags = [f.__class__(**{**f.__dict__, "track_id": 1}) for f in (flags or [])] or []
+    from rules.engine import Flag
+    flags = [Flag(1, 0, "restricted_zone", "restricted zone: north yard", box)]
+    out = draw_flagged(np.zeros((480, 640, 3), np.uint8), [tr], flags)
+    label = out[85:100, :, 2] > 200                      # red label strip above the box
+    xs = np.where(label.any(axis=0))[0]
+    assert xs.max() <= 639 and xs.min() < 500            # label slid left instead of running off the right edge

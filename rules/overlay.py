@@ -26,8 +26,9 @@ def draw_flagged(frame, tracks, flags, labels=None):
             text = f"SUSPICIOUS {name}: " + "; ".join(reasons[tid])
             (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
             top = max(0, y1 - th - 8)
-            cv2.rectangle(frame, (x1, top), (min(w - 1, x1 + tw + 4), top + th + 8), RED, -1)
-            cv2.putText(frame, text, (x1 + 2, top + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
+            left = max(0, min(x1, w - 1 - (tw + 4)))  # slide left so the whole label stays inside the frame
+            cv2.rectangle(frame, (left, top), (min(w - 1, left + tw + 4), top + th + 8), RED, -1)
+            cv2.putText(frame, text, (left + 2, top + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
         else:
             cv2.rectangle(frame, (x1, y1), (x2, y2), OK, 2)
     return frame
