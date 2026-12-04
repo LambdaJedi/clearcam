@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AeroSentinel - flag map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+  #wrap { display: flex; height: 100%; }
+  #map { flex: 1; }
+  #side { width: 320px; overflow-y: auto; border-left: 1px solid #ccc; padding: 10px; box-sizing: border-box; }
+  #side h1 { font-size: 16px; margin: 0 0 6px; }
+  .bar { font-size: 12px; color: #555; margin-bottom: 8px; }
+  .item { border: 1px solid #ddd; border-left: 4px solid #d00; border-radius: 4px; padding: 6px; margin-bottom: 8px; cursor: pointer; font-size: 13px; }
+  .item:hover { background: #fff4f4; }
+  .item img { width: 100%; border-radius: 3px; margin-top: 4px; }
+  .muted { color: #777; font-size: 12px; }
+  @media (max-width: 700px) { #wrap { flex-direction: column; } #side { width: auto; height: 40%; border-left: 0; border-top: 1px solid #ccc; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="side">
+    <h1>Flagged activity</h1>
+    <div class="bar">Camera: <select id="cam"><option value="">all</option></select>
+      <span id="count"></span></div>
+    <div id="list"></div>
+  </div>
+</div>
+<script>
+const map = L.map('map').setView([-26.2045, 28.0478], 17);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+const zoneLayer = L.layerGroup().addTo(map), flagLayer = L.layerGroup().addTo(map), droneLayer = L.layerGroup().addTo(map);
+let first = true, markers = {};
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function loadZones() {
+  const zones = await (await fetch('/get_zones')).json();
+  zoneLayer.clearLayers();
+  zones.forEach(z => L.polygon(z.polygon, { color: '#d00', weight: 2, fillOpacity: 0.08, dashArray: '6 4' }).bindTooltip(z.name).addTo(zoneLayer));
+}
+
+async function loadFlags() {
+  const cam = document.getElementById('cam').value;
+  const events = await (await fetch('/get_flags?limit=100' + (cam ? '&cam=' + encodeURIComponent(cam) : ''))).json();
+  flagLayer.clearLayers(); droneLayer.clearLayers(); markers = {};
+  const list = document.getElementById('list'); list.innerHTML = '';
+  const cams = new Set(); const pts = [];
+  events.forEach((e, i) => {
+    cams.add(e.cam);
+    const reasons = [...new Set(e.flags.map(f => f.reason))].join('; ');
+    const when = e.wallclock ? new Date(e.wallclock * 1000).toLocaleString() : '';
+    const html = `<b>${esc(reasons)}</b><br><span class="muted">${esc(e.cam)} - ${esc(when)}</span>` +
+      (e.image ? `<br><a href="${esc(e.image)}" target="_blank"><img src="${esc(e.image)}"></a>` : '');
+    const gps = (e.flags.find(f => f.gps) || {}).gps;
+    if (gps) {
+      const m = L.circleMarker(gps, { radius: 9, color: '#900', fillColor: '#f00', fillOpacity: 0.8 }).bindPopup(html, { minWidth: 240 }).addTo(flagLayer);
+      markers[i] = m; pts.push(gps);
+    }
+    if (e.drone) L.circleMarker(e.drone, { radius: 3, color: '#06c', fillOpacity: 1 }).bindTooltip('drone position').addTo(droneLayer);
+    const div = document.createElement('div'); div.className = 'item';
+    div.innerHTML = html + (gps ? '' : '<br><span class="muted">no GPS for this event</span>');
+    div.onclick = () => { if (markers[i]) { map.setView(markers[i].getLatLng(), 19); markers[i].openPopup(); } };
+    list.appendChild(div);
+  });
+  document.getElementById('count').textContent = events.length + ' event(s)';
+  const sel = document.getElementById('cam');
+  [...cams].filter(c => ![...sel.options].some(o => o.value === c)).forEach(c => sel.add(new Option(c, c)));
+  if (first && pts.length) { map.fitBounds(L.latLngBounds(pts).pad(0.3)); first = false; }
+  if (!events.length) list.innerHTML = '<div class="muted">No flagged events yet.</div>';
+}
+
+document.getElementById('cam').onchange = loadFlags;
+loadZones().then(loadFlags);
+setInterval(loadFlags, 10000);
+</script>
+</body>
+</html>

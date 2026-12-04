@@ -31,6 +31,7 @@ import os
 from ocsort_tracker import ocsort
 import selfnotify
 from rules import load_rules, draw_flagged
+from rules.flaglog import list_flags, load_zones
 
 (BASE_DIR / "cameras").mkdir(parents=True, exist_ok=True)
 models = {1: "t", 2: "s", 3: "m", 4: "c", 5: "e", 6: "nano", 7: "small", 8:"medium", 9:"large"}
@@ -791,6 +792,24 @@ class HLSRequestHandler(BaseHTTPRequestHandler):
           output_path.unlink()
 
         if parsed_path.path == "/get_vapid_key": return self.send_200(body={"vapid_key":selfnotify.keygen()})
+
+        if parsed_path.path == "/map":
+          with open("flagmap.html", "r", encoding="utf-8") as f: html = f.read()
+          self.send_response(200)
+          self.send_header('Content-type', 'text/html')
+          self.end_headers()
+          self.wfile.write(html.encode('utf-8'))
+          return
+
+        if parsed_path.path == "/get_flags": # saved flag events (newest first) for the map view
+          try: limit = int(query.get("limit", [200])[0])
+          except ValueError: limit = 200
+          self.send_200(list_flags(BASE_DIR, cam=cam_name, date=query.get("date", [None])[0], limit=limit))
+          return
+
+        if parsed_path.path == "/get_zones": # restricted-zone polygons from patrol_rules.json
+          self.send_200(load_zones(BASE_DIR / "patrol_rules.json"))
+          return
 
         if parsed_path.path == "/get_telemetry":
           if not cam_name:
