@@ -807,6 +807,12 @@ class HLSRequestHandler(BaseHTTPRequestHandler):
           self.send_200(list_flags(BASE_DIR, cam=cam_name, date=query.get("date", [None])[0], limit=limit))
           return
 
+        if parsed_path.path == "/get_plan": # planned zones + routes from tools/plan_patrol.py
+          plan_file = BASE_DIR / "patrol_routes.json"
+          try: self.send_200(json.loads(plan_file.read_text(encoding="utf-8")) if plan_file.exists() else {})
+          except (OSError, ValueError): self.send_200({})
+          return
+
         if parsed_path.path == "/get_zones": # restricted-zone polygons from patrol_rules.json
           self.send_200(load_zones(BASE_DIR / "patrol_rules.json"))
           return

@@ -33,7 +33,7 @@
 <script>
 const map = L.map('map').setView([-26.2045, 28.0478], 17);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-const zoneLayer = L.layerGroup().addTo(map), flagLayer = L.layerGroup().addTo(map), droneLayer = L.layerGroup().addTo(map);
+const planLayer = L.layerGroup().addTo(map), zoneLayer = L.layerGroup().addTo(map), flagLayer = L.layerGroup().addTo(map), droneLayer = L.layerGroup().addTo(map);
 let first = true, markers = {};
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -74,8 +74,21 @@ async function loadFlags() {
   if (!events.length) list.innerHTML = '<div class="muted">No flagged events yet.</div>';
 }
 
+const COLORS = ['#1b7f3b', '#7a3db8', '#c26a00', '#0a7d8c', '#a3295b'];
+async function loadPlan() {
+  const plan = await (await fetch('/get_plan')).json();
+  planLayer.clearLayers();
+  (plan.drones || []).forEach((d, i) => {
+    const c = COLORS[i % COLORS.length];
+    L.polygon(d.zone, { color: c, weight: 2, fillOpacity: 0.06 }).bindTooltip(`Drone ${d.id}: ${d.est_minutes} min per lap`).addTo(planLayer);
+    L.polyline(d.route, { color: c, weight: 2, opacity: 0.8 }).addTo(planLayer);
+  });
+  const all = (plan.drones || []).flatMap(d => d.zone);
+  if (all.length && first) { map.fitBounds(L.latLngBounds(all).pad(0.1)); first = false; }
+}
+
 document.getElementById('cam').onchange = loadFlags;
-loadZones().then(loadFlags);
+loadPlan().then(loadZones).then(loadFlags);
 setInterval(loadFlags, 10000);
 </script>
 </body>
