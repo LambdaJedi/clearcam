@@ -210,7 +210,7 @@ class VideoCapture:
     self.last_frames[cam_name] = deque(maxlen=2)
     self.vod[cam_name] = is_vod_src(src)
     # make_source returns a VODSource for recorded files and a LiveSource for everything else
-    self.source[cam_name] = make_source(cam_name, src)
+    self.source[cam_name] = make_source(cam_name, src, plan_path=BASE_DIR / "patrol_routes.json")
     self.metadata[cam_name] = self.source[cam_name].metadata
     self.rules[cam_name] = load_rules(BASE_DIR / "patrol_rules.json") # no file -> no rules -> no behaviour change
     self.last_tracks[cam_name], self.last_flags[cam_name] = [], []
@@ -805,6 +805,10 @@ class HLSRequestHandler(BaseHTTPRequestHandler):
           try: limit = int(query.get("limit", [200])[0])
           except ValueError: limit = 200
           self.send_200(list_flags(BASE_DIR, cam=cam_name, date=query.get("date", [None])[0], limit=limit))
+          return
+
+        if parsed_path.path == "/get_drones": # live position of every camera that has GPS telemetry
+          self.send_200({name: m for name, m in dict(cam.frame_meta).items() if isinstance(m, dict) and "lat" in m and "lon" in m})
           return
 
         if parsed_path.path == "/get_plan": # planned zones + routes from tools/plan_patrol.py

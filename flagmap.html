@@ -33,7 +33,7 @@
 <script>
 const map = L.map('map').setView([-26.2045, 28.0478], 17);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-const planLayer = L.layerGroup().addTo(map), zoneLayer = L.layerGroup().addTo(map), flagLayer = L.layerGroup().addTo(map), droneLayer = L.layerGroup().addTo(map);
+const planLayer = L.layerGroup().addTo(map), zoneLayer = L.layerGroup().addTo(map), flagLayer = L.layerGroup().addTo(map), droneLayer = L.layerGroup().addTo(map), liveLayer = L.layerGroup().addTo(map);
 let first = true, markers = {};
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -86,6 +86,18 @@ async function loadPlan() {
   const all = (plan.drones || []).flatMap(d => d.zone);
   if (all.length && first) { map.fitBounds(L.latLngBounds(all).pad(0.1)); first = false; }
 }
+
+async function loadDrones() {
+  try {
+    const drones = await (await fetch('/get_drones')).json();
+    liveLayer.clearLayers();
+    Object.entries(drones).forEach(([name, m]) => {
+      L.circleMarker([m.lat, m.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#0a58ca', fillOpacity: 1 })
+        .bindTooltip(`${esc(name)} - battery ${m.battery_pct ?? '?'}%`, { permanent: true, direction: 'right' }).addTo(liveLayer);
+    });
+  } catch (e) { /* ClearCam restarting; try again next tick */ }
+}
+setInterval(loadDrones, 2000);
 
 document.getElementById('cam').onchange = loadFlags;
 loadPlan().then(loadZones).then(loadFlags);

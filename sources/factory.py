@@ -2,6 +2,7 @@
 from sources.base import VideoSource
 from sources.drone import DroneSource
 from sources.live import LiveSource
+from sources.plan import provider_for_camera
 from sources.vod import VODSource
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv', '.webm')
@@ -18,17 +19,18 @@ def is_vod_src(src: str) -> bool:
     return not src.startswith(DRONE_PREFIX) and src.endswith(VIDEO_EXTENSIONS)
 
 
-def make_source(name: str, src: str, metadata: dict | None = None) -> VideoSource:
+def make_source(name: str, src: str, metadata: dict | None = None, plan_path=None) -> VideoSource:
     """Construct a VideoSource for the given src.
 
-    - "drone:<url>"           -> DroneSource (live video + telemetry)
+    - "drone:<url>"           -> DroneSource (live video + telemetry; a camera named drone_<n> flies
+                                 drone n of the plan at plan_path, others use the default patrol)
     - a recorded-file extension -> VODSource
     - anything else            -> LiveSource (rtsp://, http://, udp://, a device, ...)
     """
     if not isinstance(src, str):
         raise TypeError(f"src must be a string, got {type(src).__name__}")
     if src.startswith(DRONE_PREFIX):
-        return DroneSource(name, src, metadata=metadata)
+        return DroneSource(name, src, metadata=metadata, telemetry=provider_for_camera(name, plan_path))
     if is_vod_src(src):
         return VODSource(name, src, metadata)
     return LiveSource(name, src, metadata)

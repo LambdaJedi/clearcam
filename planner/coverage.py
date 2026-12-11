@@ -231,7 +231,8 @@ def plan_patrol(config: dict) -> dict:
     return {"drones": drones, "footprint": {k: round(v, 2) for k, v in fp.items()},
             "coverage": {"fraction": round(frac, 4), "sampled_points": sampled,
                          "gaps": [list(fr.to_latlon(*p)) for p in gaps]},
-            "property_area_ha": round(area(poly) / 10000.0, 2), "warnings": warnings}
+            "property_area_ha": round(area(poly) / 10000.0, 2), "warnings": warnings,
+            "settings": {"speed_mps": cfg["speed_mps"], "altitude_m": cfg["altitude_m"]}}
 
 
 def load_plan_config(path) -> dict:
